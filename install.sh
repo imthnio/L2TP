@@ -105,6 +105,7 @@ elif [ "$LEGACY" = 1 ]; then
       } if(quoted)exit 2; return s
     }
     BEGIN {user=ENVIRON["L2TP_MATCH_USER"]}
+    /^[ \t]*(#|$)/ {next}
     {line=$0; u=token(); server=token(); password=token(); if(u==user && server=="*"){print password; found++;}}
     END {if(found!=1)exit 2}' /etc/ppp/chap-secrets 2>/dev/null) || fatal '无法无歧义读取旧密码；请用 L2TP_USER/L2TP_PASS 环境变量明确提供账号，或先保留旧配置联系维护者'
   fi
@@ -351,6 +352,7 @@ cat > "$RUNTIME.new" <<'L2TP_RUNTIME_EOF'
 # 本脚本只改自己的东西：路由表 24680、优先级 8900~8930 的策略规则、nftables 表 l2tp_vps、服务和 l2tp-aa 网卡，
 # 以及设置了排除端口时，内核保留端口（ip_local_reserved_ports）里本项目自己加的那几项。
 set -eu
+umask 077
 trap '' HUP
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -368,7 +370,7 @@ TAG=l2tp-vps
 # ipv6_on：系统是否启用了 IPv6。
 fatal() { printf '%s\n' "$*" >&2; exit 1; }
 load() { [ -f "$STATE/v2-owned" ] || fatal '尚未安装新版'; . "$STATE/net.env"; }
-ipv6_on() { [ -e /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" != 1 ]; }
+ipv6_on() { [ -e /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" != 1 ]; }
 # render_firewall：生成 nftables 防火墙规则（inet 表同时管 IPv4 和 IPv6）。
 #   l2tp_route  本机发出的"回包"（别人连进来的连接的回应）打上 MARK，内核会据此重新选路，从原生网卡发回。
 #   l2tp_bridge 从 Docker 网桥等其他网卡转发出去的回包也打上 MARK，按原路返回。
@@ -572,6 +574,7 @@ portset() {
       for (i = 1; i <= n; i++) {
         gsub(/[^0-9-]/, "", p[i]); if (p[i] == "") continue
         if (split(p[i], x, "-") == 2) { lo = x[1] + 0; hi = x[2] + 0 } else { lo = p[i] + 0; hi = lo }
+        if (lo < 1) lo = 1
         if (hi > 65535) hi = 65535
         for (; lo <= hi; lo++) set[lo] = 1
       }
@@ -597,13 +600,14 @@ bypass_reserve() {
   [ -f "$RESERVED" ] || return 1
   want=; [ "${1:-}" = release ] || want=$(port_list ,)
   owned=$(cat "$STATE/bypass-reserved" 2>/dev/null || true)
-  current=$(cat "$RESERVED")
+  current=$(cat "$RESERVED" 2>/dev/null) || return 1
   release=$(portset minus "$owned" "$want")
   if [ -n "$release" ]; then
     current=$(portset minus "$current" "$release")
     { printf '%s\n' "$current" > "$RESERVED"; } 2>/dev/null || return 1
     owned=$(portset minus "$owned" "$release")
     printf '%s\n' "$owned" > "$STATE/bypass-reserved"
+    chmod 600 "$STATE/bypass-reserved"
   fi
   added=$(portset minus "$want" "$current")
   # 系统随机分配源端口时从"临时端口范围"（默认 32768-60999）里挑。保留太多会让 xl2tpd 和所有程序
@@ -618,6 +622,7 @@ bypass_reserve() {
     { printf '%s\n' "${current:+$current,}$added" > "$RESERVED"; } 2>/dev/null || return 1
     owned=$(portset minus "${owned:+$owned,}$added" '')
     printf '%s\n' "$owned" > "$STATE/bypass-reserved"
+    chmod 600 "$STATE/bypass-reserved"
   fi
   portset has "$(cat "$RESERVED")" "$want"
 }
@@ -724,6 +729,7 @@ bypass_scan() {
     }
     $1 == "tcp" || $1 == "udp" {
       port = $5; sub(/.*:/, "", port); port += 0; rest = $0
+      if (port < 1 || port > 65535) next
       # 只在本机内部监听（127.0.0.1、::1）的端口，外面连不进来，不可能是对外的节点，比如 xray 的 API、
       # sing-box 的 clash_api、3x-ui 内部用的端口。几乎每个节点程序都有一个，不能因为它就拒绝按程序排除。
       addr = $5; sub(/:[^:]*$/, "", addr)
@@ -850,9 +856,12 @@ EOF
   # shellcheck disable=SC2086
   still=$(ipt_bypass $failed)
   {
-    printf '%s\n' "$scan" | awk -F'|' -v s=" $(printf '%s' "$still" | tr '\n' ' ') " '
+    STILL=" $(printf '%s' "$still" | tr '\n' ' ') " awk -F'|' '
+      BEGIN { s = ENVIRON["STILL"] }
       $1 == "ok" && index(s, " " $2 " ") { print "fail|" $2 "|" $3; next }
-      { print }'
+      { print }' <<EOF
+$scan
+EOF
     reserve_ok || echo 'noreserve||'
   } > /run/l2tp-vps-bypass.status
   printf '%s\n' "$sig" > /run/l2tp-vps-bypass.sig
@@ -873,6 +882,7 @@ listen_sig() {
     }
     $1 == "tcp" || $1 == "udp" {
       port = $5; sub(/.*:/, "", port); port += 0
+      if (port < 1 || port > 65535) next
       if ($1 == "udp" && port >= elo && port <= ehi && !inset(port)) next
       ino = ""; for (i = 6; i <= NF; i++) if ($i ~ /^ino:/) ino = $i
       print $1, $5, ino
@@ -1028,9 +1038,9 @@ peer_up() {
   # 做的事：在隧道表加默认路由 dev l2tp-aa metric 100，从此新连接都走隧道，并同步隧道 IP 到禁入站集合。
   [ "${1:-}" = "$PEER" ] && [ "${6:-}" = "$TAG" ] && [ ! -f "$STATE/disabled" ] || return 0
   ip -4 route replace default dev "$PEER" metric 100 table "$TABLE"
-  sysctl -w "net.ipv4.conf.$PEER.rp_filter=0" >/dev/null || true
-  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null || true
-  sysctl -w net.ipv4.conf.all.src_valid_mark=0 >/dev/null || true
+  sysctl -w "net.ipv4.conf.$PEER.rp_filter=0" >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.conf.all.src_valid_mark=0 >/dev/null 2>&1 || true
   sync_tunnel_addrs
   peer_v6 "$@"
 }
@@ -1123,25 +1133,31 @@ EOF
 )
 # legacy_source_rule：检查是否还有旧版留下的"原生 IP 直连"规则。
 legacy_source_rule() {
-  [ -f "$STATE/native-v4.txt" ] || return 1
-  while IFS= read -r addr; do
-    [ -n "$addr" ] || continue
-    if ip -4 rule show pref 8910 2>/dev/null | grep -F "from $addr" >/dev/null; then
-      return 0
-    fi
-  done < "$STATE/native-v4.txt"
-  [ -f "$STATE/native-v6.txt" ] || return 1
-  while IFS= read -r addr; do
-    [ -n "$addr" ] || continue
-    if ip -6 rule show pref 8910 2>/dev/null | grep -F "from $addr" >/dev/null; then
-      return 0
-    fi
-  done < "$STATE/native-v6.txt"
+  if [ -f "$STATE/native-v4.txt" ]; then
+    rules4=$(ip -4 rule show pref 8910 2>/dev/null || true)
+    while IFS= read -r addr; do
+      [ -n "$addr" ] || continue
+      if printf '%s\n' "$rules4" | awk -v a="$addr" '{for(i=1;i<NF;i++) if($i=="from" && ($(i+1)==a || $(i+1)==a"/32")) {f=1; exit}} END{exit !f}'; then
+        return 0
+      fi
+    done < "$STATE/native-v4.txt"
+  fi
+  if [ -f "$STATE/native-v6.txt" ]; then
+    rules6=$(ip -6 rule show pref 8910 2>/dev/null || true)
+    while IFS= read -r addr; do
+      [ -n "$addr" ] || continue
+      if printf '%s\n' "$rules6" | awk -v a="$addr" '{for(i=1;i<NF;i++) if($i=="from" && ($(i+1)==a || $(i+1)==a"/128")) {f=1; exit}} END{exit !f}'; then
+        return 0
+      fi
+    done < "$STATE/native-v6.txt"
+  fi
   return 1
 }
 policy_missing() {
   # policy_missing：检查保护是否完整。防火墙表还在，但链或策略规则被别的程序删掉的情况也要发现。
   nft list table inet l2tp_vps >/dev/null 2>&1 || return 0
+  nft list chain inet l2tp_vps output >/dev/null 2>&1 || return 0
+  nft list chain inet l2tp_vps forward >/dev/null 2>&1 || return 0
   nft list chain inet l2tp_vps tunnel_in >/dev/null 2>&1 || return 0
   nft list chain inet l2tp_vps tunnel_forward >/dev/null 2>&1 || return 0
   legacy_source_rule && return 0
@@ -1227,7 +1243,11 @@ watch() {
     fi
     # 每 3 秒看一眼防火墙表还在不在：重启 nftables 服务或执行 nft flush ruleset 会把它清掉，
     # 如果此时隧道正好断开，原生网卡就没有保护了。发现丢了立即补回；平时每 15 秒做一次完整巡检。
-    if [ "$tick" -lt 15 ] && nft list table inet l2tp_vps >/dev/null 2>&1; then continue; fi
+    if ! nft list table inet l2tp_vps >/dev/null 2>&1; then
+      (load; restore_policy) || true
+    elif [ "$tick" -lt 15 ]; then
+      continue
+    fi
     tick=0
     # refresh 在子进程里运行，若它发现域名换了 IP 并改写了 net.env，后面要重新 load 一次才能拿到新 IP。
     (load; refresh; load; restore_policy; endpoint_route; ensure_peer_route) || true
@@ -1280,9 +1300,9 @@ remove_routes() {
   drop_rule -6 pref 8920 table "$TABLE"
   drop_rule -6 pref 8930 blackhole
   ip -4 route show table "$TABLE" dev "$NATIVE_IF" scope link 2>/dev/null | while IFS= read -r line; do
-    case "$line" in ''|default*|prohibit*) continue;; esac
-    # shellcheck disable=SC2086
-    ip -4 route del $line table "$TABLE" 2>/dev/null || true
+    dest=${line%% *}
+    case "$dest" in ''|default|prohibit) continue;; esac
+    ip -4 route del "$dest" dev "$NATIVE_IF" table "$TABLE" 2>/dev/null || true
   done
   ip -6 route show table "$TABLE" dev "$NATIVE_IF" 2>/dev/null | while IFS= read -r line; do
     dest=${line%% *}
@@ -1380,7 +1400,7 @@ update() (
   # GitHub API 对同一个 IP 每小时只给 60 次，共享 IP 的 NAT 小鸡很容易被限流（返回 403）。
   # 这时改查 git 的引用列表（git clone 也用它），拿到的是同一个 main 提交号，没有这个次数限制。
   if [ "${#commit}" != 40 ] && fetch "https://github.com/imthnio/L2TP-VPS.git/info/refs?service=git-upload-pack" "$tmp/refs"; then
-    commit=$(tr -d '\000' < "$tmp/refs" | sed -n 's/^[0-9a-f]\{4\}\([0-9a-f]\{40\}\) refs\/heads\/main$/\1/p' | head -1)
+    commit=$(tr '\000' '\n' < "$tmp/refs" | sed -n 's/^0000//; s/^[0-9a-f]\{4\}\([0-9a-f]\{40\}\) refs\/heads\/main$/\1/p' | head -1)
   fi
   [ -n "$commit" ] || fatal '无法确认最新版本（网络错误或 GitHub 限流），未安装缓存旧版'
   [ "${#commit}" = 40 ] || fatal 'GitHub 未返回有效提交'
@@ -1395,7 +1415,7 @@ update() (
 rollback() {
   [ -f "$STATE/rollback-path" ] || fatal '没有可离线回滚的新版快照；旧版迁移失败请使用 recover'
   previous=$(cat "$STATE/rollback-path")
-  case "$previous" in "$STATE"/backups/*) ;; *) fatal '无效的备份路径';; esac
+  case "$previous" in *..*) fatal '无效的备份路径';; "$STATE"/backups/*) ;; *) fatal '无效的备份路径';; esac
   [ -f "$previous/install.sh" ] || fatal '上一版本安装器不存在'
   [ -f "$previous/server" ] && [ -f "$previous/user" ] && [ -f "$previous/password" ] || fatal '快照缺少账号文件'
   # 快照只有 root 能写，比临时下载更可信。
@@ -1627,8 +1647,8 @@ mru 1400
 ifname l2tp-aa
 ipparam l2tp-vps
 EOF
-  user_q=$(printf '%s' "$USER_NAME" | sed 's/\\/\\\\/g; s/"/\\"/g')
-  pass_q=$(printf '%s' "$PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  user_q=$(printf '%s\n' "$USER_NAME" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  pass_q=$(printf '%s\n' "$PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
   printf 'user "%s"\npassword "%s"\n' "$user_q" "$pass_q" >> "$STATE/options"
   chmod 600 "$STATE/xl2tpd.conf" "$STATE/options"
 }
@@ -1646,7 +1666,7 @@ for hook in ip-up ip-down ipv6-up ipv6-down; do
     hf="/etc/ppp/$hook"
     if [ ! -f "$hf" ]; then printf '#!/bin/sh\n' > "$hf"; chmod 755 "$hf"; fi
     if ! grep -q "$hook.d" "$hf"; then
-      if grep -Eq '^[[:space:]]*(exit|exec)[[:space:]]' "$hf"; then fatal "自定义 $hf 提前退出，无法安全安装钩子"; fi
+      if grep -Eq '^[[:space:]]*(exit|exec)([[:space:]]|$)' "$hf"; then fatal "自定义 $hf 提前退出，无法安全安装钩子"; fi
       printf '\n# L2TP-VPS dispatcher\nfor hs in /etc/ppp/%s.d/*; do\n  [ ! -x "$hs" ] || "$hs" "$@"\ndone\n' "$hook" >> "$hf"
     fi
   fi
@@ -1755,9 +1775,9 @@ net.ipv4.conf.all.rp_filter=0
 net.ipv4.conf.default.rp_filter=0
 net.ipv4.conf.all.src_valid_mark=0
 EOF
-sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null || true
-sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null || true
-sysctl -w net.ipv4.conf.all.src_valid_mark=0 >/dev/null || true
+sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.all.src_valid_mark=0 >/dev/null 2>&1 || true
 # ---------- 第 13 步：打开断线保护，然后准备拨号 ----------
 # guard：装好防火墙和策略路由；route：让发往 L2TP 服务器的包走原生网卡（隧道本身得从原生网卡出去）。
 "$RUNTIME" guard
@@ -1864,7 +1884,7 @@ out=$(curl -4 --noproxy '*' -fsS --connect-timeout 10 --max-time 20 https://api.
 out=$(printf '%s' "$out" | tr -d '[:space:]')
 if ! printf '%s\n' "$out" | awk -F. 'NF!=4{exit 1}{for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i>255)exit 1}'; then
   # 隧道通了但 DNS 暂时不通时，换一个直接用 IP 访问的地址再查一次出口。
-  trace=$(curl -4 --noproxy '*' -kfsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
+  trace=$(curl -4 --noproxy '*' -fsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
   out=$(printf '%s\n' "$trace" | awk -F= '$1=="ip" {print $2; exit}')
   out=$(printf '%s' "$out" | tr -d '[:space:]')
 fi
@@ -1886,7 +1906,7 @@ printf '%s\n' "$from_native" | grep -q "dev $PEER" || fatal '绑定 VPS 原地�
 bound=$(curl -4 --noproxy '*' --interface "$NATIVE_IP" -fsS --connect-timeout 10 --max-time 20 https://api.ipify.org || curl -4 --noproxy '*' --interface "$NATIVE_IP" -fsS --connect-timeout 10 --max-time 20 https://ifconfig.me || true)
 bound=$(printf '%s' "$bound" | tr -d '[:space:]')
 if ! printf '%s\n' "$bound" | awk -F. 'NF!=4{exit 1}{for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i>255)exit 1}'; then
-  trace=$(curl -4 --noproxy '*' --interface "$NATIVE_IP" -kfsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
+  trace=$(curl -4 --noproxy '*' --interface "$NATIVE_IP" -fsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
   bound=$(printf '%s\n' "$trace" | awk -F= '$1=="ip" {print $2; exit}')
   bound=$(printf '%s' "$bound" | tr -d '[:space:]')
 fi

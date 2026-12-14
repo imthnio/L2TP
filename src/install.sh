@@ -105,6 +105,7 @@ elif [ "$LEGACY" = 1 ]; then
       } if(quoted)exit 2; return s
     }
     BEGIN {user=ENVIRON["L2TP_MATCH_USER"]}
+    /^[ \t]*(#|$)/ {next}
     {line=$0; u=token(); server=token(); password=token(); if(u==user && server=="*"){print password; found++;}}
     END {if(found!=1)exit 2}' /etc/ppp/chap-secrets 2>/dev/null) || fatal '无法无歧义读取旧密码；请用 L2TP_USER/L2TP_PASS 环境变量明确提供账号，或先保留旧配置联系维护者'
   fi
@@ -441,8 +442,8 @@ mru 1400
 ifname l2tp-aa
 ipparam l2tp-vps
 EOF
-  user_q=$(printf '%s' "$USER_NAME" | sed 's/\\/\\\\/g; s/"/\\"/g')
-  pass_q=$(printf '%s' "$PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  user_q=$(printf '%s\n' "$USER_NAME" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  pass_q=$(printf '%s\n' "$PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')
   printf 'user "%s"\npassword "%s"\n' "$user_q" "$pass_q" >> "$STATE/options"
   chmod 600 "$STATE/xl2tpd.conf" "$STATE/options"
 }
@@ -460,7 +461,7 @@ for hook in ip-up ip-down ipv6-up ipv6-down; do
     hf="/etc/ppp/$hook"
     if [ ! -f "$hf" ]; then printf '#!/bin/sh\n' > "$hf"; chmod 755 "$hf"; fi
     if ! grep -q "$hook.d" "$hf"; then
-      if grep -Eq '^[[:space:]]*(exit|exec)[[:space:]]' "$hf"; then fatal "自定义 $hf 提前退出，无法安全安装钩子"; fi
+      if grep -Eq '^[[:space:]]*(exit|exec)([[:space:]]|$)' "$hf"; then fatal "自定义 $hf 提前退出，无法安全安装钩子"; fi
       printf '\n# L2TP-VPS dispatcher\nfor hs in /etc/ppp/%s.d/*; do\n  [ ! -x "$hs" ] || "$hs" "$@"\ndone\n' "$hook" >> "$hf"
     fi
   fi
@@ -569,9 +570,9 @@ net.ipv4.conf.all.rp_filter=0
 net.ipv4.conf.default.rp_filter=0
 net.ipv4.conf.all.src_valid_mark=0
 EOF
-sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null || true
-sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null || true
-sysctl -w net.ipv4.conf.all.src_valid_mark=0 >/dev/null || true
+sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.all.src_valid_mark=0 >/dev/null 2>&1 || true
 # ---------- 第 13 步：打开断线保护，然后准备拨号 ----------
 # guard：装好防火墙和策略路由；route：让发往 L2TP 服务器的包走原生网卡（隧道本身得从原生网卡出去）。
 "$RUNTIME" guard
@@ -678,7 +679,7 @@ out=$(curl -4 --noproxy '*' -fsS --connect-timeout 10 --max-time 20 https://api.
 out=$(printf '%s' "$out" | tr -d '[:space:]')
 if ! printf '%s\n' "$out" | awk -F. 'NF!=4{exit 1}{for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i>255)exit 1}'; then
   # 隧道通了但 DNS 暂时不通时，换一个直接用 IP 访问的地址再查一次出口。
-  trace=$(curl -4 --noproxy '*' -kfsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
+  trace=$(curl -4 --noproxy '*' -fsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
   out=$(printf '%s\n' "$trace" | awk -F= '$1=="ip" {print $2; exit}')
   out=$(printf '%s' "$out" | tr -d '[:space:]')
 fi
@@ -700,7 +701,7 @@ printf '%s\n' "$from_native" | grep -q "dev $PEER" || fatal '绑定 VPS 原地�
 bound=$(curl -4 --noproxy '*' --interface "$NATIVE_IP" -fsS --connect-timeout 10 --max-time 20 https://api.ipify.org || curl -4 --noproxy '*' --interface "$NATIVE_IP" -fsS --connect-timeout 10 --max-time 20 https://ifconfig.me || true)
 bound=$(printf '%s' "$bound" | tr -d '[:space:]')
 if ! printf '%s\n' "$bound" | awk -F. 'NF!=4{exit 1}{for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i>255)exit 1}'; then
-  trace=$(curl -4 --noproxy '*' --interface "$NATIVE_IP" -kfsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
+  trace=$(curl -4 --noproxy '*' --interface "$NATIVE_IP" -fsS --connect-timeout 10 --max-time 20 https://1.1.1.1/cdn-cgi/trace || true)
   bound=$(printf '%s\n' "$trace" | awk -F= '$1=="ip" {print $2; exit}')
   bound=$(printf '%s' "$bound" | tr -d '[:space:]')
 fi

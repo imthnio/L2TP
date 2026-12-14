@@ -236,6 +236,9 @@ su() { printf 'SU %s\\n' "$*"; }
             cmd = line.split('commit=$(', 1)[1].rsplit(')', 1)[0].replace('"$tmp/refs"', '/dev/stdin')
             r = subprocess.run(['/bin/sh', '-c', cmd], input=refs.encode(), capture_output=True, check=True)
             self.assertEqual(r.stdout.decode().strip(), 'b'*40)
+            refs_first = "001e# service=git-upload-pack\n0000015a" + "c"*40 + " refs/heads/main\0multi_ack\n0000"
+            r2 = subprocess.run(['/bin/sh', '-c', cmd], input=refs_first.encode(), capture_output=True, check=True)
+            self.assertEqual(r2.stdout.decode().strip(), 'c'*40)
         self.assertIn('https://github.com/imthnio/L2TP-VPS.git/info/refs?service=git-upload-pack)', RUNTIME)
 
     def test_update_pins_bootstrap_to_the_commit(self):
@@ -321,6 +324,35 @@ printf 'lns = 198.51.100.1\\n' > "$STATE/xl2tpd.conf"
         (snap/'bypass-ports').unlink()
         out = self.run_sh('rollback')
         self.assertEqual(out.strip(), 's.example.net|u|p|0')
+
+    def test_rollback_rejects_path_traversal(self):
+        (self.d/'rollback-path').write_text(str(self.d/'backups/../evil')+'\n')
+        r = subprocess.run(['/bin/sh'], input=RUNTIME + '\nSTATE=' + shlex.quote(str(self.d)) + '\nrollback\n', text=True, capture_output=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('无效的备份路径', r.stderr)
+
+    def test_legacy_source_rule_avoids_prefix_false_positive_and_checks_v6(self):
+        (self.d/'native-v4.txt').write_text('192.0.2.1\n')
+        setup = '''
+ip() {
+  case "$*" in
+    '-4 rule show pref 8910') echo '8910: from 192.0.2.10 lookup main';;
+    '-6 rule show pref 8910') ;;
+  esac
+}
+'''
+        out = self.run_sh('legacy_source_rule && echo HIT || echo MISS', setup)
+        self.assertEqual(out.strip(), 'MISS')
+        (self.d/'native-v4.txt').unlink()
+        setup_v6 = '''
+ip() {
+  case "$*" in
+    '-6 rule show pref 8910') echo '8910: from 2001:db8::10 lookup main';;
+  esac
+}
+'''
+        out = self.run_sh('legacy_source_rule && echo HIT || echo MISS', setup_v6)
+        self.assertEqual(out.strip(), 'HIT')
 
 class BypassTests(unittest.TestCase):
     """Excluded ports: parsing, firewall rendering, reserved ports and program detection."""
@@ -592,6 +624,7 @@ nft() {
         lines = self.scan('tcp LISTEN 0 4096 *:1112 *:* users:(("xray",pid=101,fd=3))\n'
                           'udp UNCONN 0 0 *:1112 *:* users:(("xray",pid=101,fd=5))\n'
                           'udp UNCONN 0 0 0.0.0.0:45678 0.0.0.0:* users:(("xray",pid=101,fd=9))\n'
+                          'udp UNCONN 0 0 0.0.0.0:* 0.0.0.0:* users:(("xray",pid=101,fd=10))\n'
                           'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=7,fd=3))',
                           {101: '/system.slice/xray.service', 7: '/system.slice/ssh.service'})
         self.assertEqual(lines, ['ok|/system.slice/xray.service|1112'])
@@ -748,12 +781,14 @@ nft() {
     def test_refresh_reports_rules_the_kernel_rejects(self):
         (self.d/'bypass-ports').write_text('1112\n')
         setup = (
-            "bypass_scan() { echo 'ok|/system.slice/xray.service|1112'; }\n"
+            "bypass_scan() { printf '%s\\n' 'ok|/system.slice/xray.service|1112' 'ok|/system.slice/system-hysteria\\x2dnode.slice/hysteria-node@3.service|1112'; }\n"
             'nft() { input=$(cat); case "$input" in *cgroupv2*) return 1;; esac; }\n')
         self.run_sh('bypass_refresh', setup)
         status = (self.d/'run/l2tp-vps-bypass.status').read_text()
         self.assertIn('fail|/system.slice/xray.service', status)
+        self.assertIn('fail|/system.slice/system-hysteria\\x2dnode.slice/hysteria-node@3.service', status)
         self.assertNotIn('ok|/system.slice/xray.service', status)
+        self.assertNotIn('ok|/system.slice/system-hysteria\\x2dnode.slice/hysteria-node@3.service', status)
         shown = self.run_sh('bypass_show').stdout
         self.assertIn('xray.service', shown)
         self.assertIn('没装上', shown)
@@ -834,7 +869,8 @@ class LegacyPasswordTests(unittest.TestCase):
         awk_program=code[code.index("'")+1:]
         for password in ['normal','spaces and tabs\tend','quote"slash\\hash#dollar$backtick`',' leading and trailing ']:
             escaped=password.replace('\\','\\\\').replace('"','\\"')
-            r=subprocess.run(['awk',awk_program],input=f'"user@a.1" * "{escaped}" *\n',env=dict(os.environ,L2TP_MATCH_USER='user@a.1'),text=True,capture_output=True)
+            chap = f'# comment with unclosed "quote and trailing \\\n\n"user@a.1" * "{escaped}" *\n'
+            r=subprocess.run(['awk',awk_program],input=chap,env=dict(os.environ,L2TP_MATCH_USER='user@a.1'),text=True,capture_output=True)
             self.assertEqual(r.returncode,0,r.stderr)
             self.assertEqual(r.stdout,password+'\n')
 
